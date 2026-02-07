@@ -8,6 +8,7 @@ use axum::{
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 use std::sync::Arc;
+use serde::Serialize;
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
@@ -236,19 +237,52 @@ async fn handle_client_message(
             player_id: msg_player_id,
             input_x,
             input_y,
+            ability_pressed,
+            sequence_number,
+            timestamp,
+            // Legacy v1 fields
+            position_x,
+            position_y,
+            rotation,
+            velocity_x,
+            velocity_y,
             action,
-            timestamp: _,
+            is_ability_active,
+            active_upgrade_id,
+            skin_id,
         } => {
             if msg_player_id != player_id {
                 return Ok(None); // Silently ignore
             }
+            // Check if this room has a server-authoritative game instance (v2)
+            if game_state.has_game_instance(room_id) {
 
-            // Update player position (simplified - real impl would use physics)
-            game_state.update_player_position(room_id, player_id, *input_x, *input_y);
-
-            // Handle action
-            if *action == 1 {
-                // Use ability - could trigger game events
+                // V2: Send input to server game instance
+                let input = crate::server_game::PlayerInput {
+                    room_id: room_id.clone(),
+                    player_id: player_id.to_string(),
+                    input_x: *input_x,
+                    input_y: *input_y,
+                    ability_pressed: *ability_pressed,
+                    sequence_number: *sequence_number,
+                    timestamp: *timestamp,
+                };
+                game_state.add_player_input(room_id, input).await;
+            } else if let Some(px) = position_x {
+                // V1 fallback: Update player position directly
+                game_state.update_player_state(
+                    room_id,
+                    player_id,
+                    *px,
+                    position_y.unwrap_or(0.0),
+                    rotation.unwrap_or(0.0),
+                    velocity_x.unwrap_or(0.0),
+                    velocity_y.unwrap_or(0.0),
+                    action.unwrap_or(0),
+                    is_ability_active.unwrap_or(false),
+                    active_upgrade_id.unwrap_or(0),
+                    skin_id.unwrap_or(0),
+                );
             }
 
             Ok(None)
@@ -293,50 +327,108 @@ async fn handle_client_message(
 }
 
 /// Background task: Game state broadcast loop (20Hz)
+/// Handles both v1 (client-authoritative) and v2 (server-authoritative) games
 pub async fn game_loop(game_state: Arc<GameStateManager>) {
     let mut interval = tokio::time::interval(tokio::time::Duration::from_millis(50));
+    let dt = 0.05; // 50ms = 20Hz
 
     loop {
         interval.tick().await;
 
-        // For each active room, broadcast game state
-        for room_ref in game_state.rooms.iter() {
-            let room = room_ref.value();
+        // Collect room IDs to process
+        let room_ids: Vec<String> = game_state.rooms.iter()
+            .filter(|r| r.status == crate::models::RoomStatus::InProgress)
+            .map(|r| r.id.clone())
+            .collect();
 
-            // Only broadcast for in-progress games
-            if room.status != crate::models::RoomStatus::InProgress {
-                continue;
-            }
+        for room_id in room_ids {
+            // Check if this room has a v2 game instance
+            if let Some(game_instance) = game_state.get_game_instance(&room_id) {
+                // V2: Server-authoritative game loop
+                let mut game = game_instance.write().await;
+                game.update(dt);
 
-            // Build player states
-            let players: Vec<PlayerGameState> = room
-                .players
-                .iter()
-                .map(|p| PlayerGameState {
-                    player_id: p.id.clone(),
-                    position_x: p.position_x,
-                    position_y: p.position_y,
-                    velocity_x: 0.0,
-                    velocity_y: 0.0,
-                    rotation: 0.0,
-                    health: 100,
-                    score: p.score,
-                    is_alive: true,
-                    active_ability: 0,
-                })
-                .collect();
+                let state = game.get_state(false); // Don't include full map on updates
+                let is_finished = game.status == crate::server_game::GameStatus::Finished;
 
-            let state_update = GameStateUpdate {
-                room_id: room.id.clone(),
-                timestamp: Utc::now().timestamp_millis(),
-                players,
-                game_objects: vec![],
-                events: vec![],
-            };
+                // Broadcast state update
+                if let Some(tx) = game_state.room_broadcasts.get(&room_id) {
+                    // Send as v2 format using a custom JSON message
+                    let msg = ServerMessage::GameStateUpdateV2{ state: state.clone() };
+                    if state.map_changes.len() > 0 {
+                        info!("sending game state update cell: {:?}",  serde_json::to_string(&msg));
+                    }
+                   let _ = tx.send(ServerMessage::GameStateUpdateV2{ state });
+                    // let _ = tx.send(ServerMessage::Error {
+                    //     code: 0,
+                    //     message: msg.to_string()
+                    // });
+                }
 
-            // Broadcast to room
-            if let Some(tx) = game_state.room_broadcasts.get(&room.id) {
-                let _ = tx.send(ServerMessage::GameStateUpdate { state: state_update });
+
+                // Handle game over
+                if is_finished {
+                    let winner = game.get_winner();
+                    let final_scores = game.get_final_scores();
+                    drop(game); // Release lock before modifying state
+
+                    // Update room status
+                    if let Some(mut room) = game_state.rooms.get_mut(&room_id) {
+                        room.status = crate::models::RoomStatus::Finished;
+                    }
+
+                    // Broadcast game over
+                    if let Some(tx) = game_state.room_broadcasts.get(&room_id) {
+                        let _ = tx.send(ServerMessage::GameEnded {
+                            room_id: room_id.clone(),
+                            winner_id: winner,
+                            final_scores: final_scores.iter()
+                                .map(|s| (s.player_id.clone(), s.score))
+                                .collect(),
+                        });
+                    }
+
+                    // Clean up game instance
+                    game_state.remove_game_instance(&room_id);
+                }
+            } else {
+                // V1: Legacy client-authoritative mode
+                if let Some(room) = game_state.get_room(&room_id) {
+                    let players: Vec<PlayerGameState> = room
+                        .players
+                        .iter()
+                        .map(|p| {
+                            let extended = game_state.get_player_extended_state(&room.id, &p.id);
+                            PlayerGameState {
+                                player_id: p.id.clone(),
+                                position_x: p.position_x,
+                                position_y: p.position_y,
+                                velocity_x: extended.as_ref().map(|e| e.velocity_x).unwrap_or(0.0),
+                                velocity_y: extended.as_ref().map(|e| e.velocity_y).unwrap_or(0.0),
+                                rotation: extended.as_ref().map(|e| e.rotation).unwrap_or(0.0),
+                                health: 100,
+                                score: p.score,
+                                is_alive: true,
+                                active_ability: extended.as_ref().map(|e| e.action).unwrap_or(0),
+                                is_ability_active: extended.as_ref().map(|e| e.is_ability_active).unwrap_or(false),
+                                active_upgrade_id: extended.as_ref().map(|e| e.active_upgrade_id).unwrap_or(p.upgrade_id),
+                                skin_id: extended.as_ref().map(|e| e.skin_id).unwrap_or(p.skin_id),
+                            }
+                        })
+                        .collect();
+
+                    let state_update = GameStateUpdate {
+                        room_id: room.id.clone(),
+                        timestamp: Utc::now().timestamp_millis(),
+                        players,
+                        game_objects: vec![],
+                        events: vec![],
+                    };
+
+                    if let Some(tx) = game_state.room_broadcasts.get(&room.id) {
+                        let _ = tx.send(ServerMessage::GameStateUpdate { state: state_update });
+                    }
+                }
             }
         }
     }

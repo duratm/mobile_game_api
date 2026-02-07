@@ -1,12 +1,13 @@
 use chrono::Utc;
 use dashmap::DashMap;
 use std::sync::Arc;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, RwLock};
 
 use crate::models::{
     GameMode, GameRoom, MatchmakingResponse, MatchmakingStatus, RoomPlayer, RoomStatus,
-    RoomSettings, ServerMessage,
+    RoomSettings, ServerMessage, AuthoritativeGameState,
 };
+use crate::server_game::{GameInstance, PlayerInput, ServerRoomSettings};
 
 /// Entry in the matchmaking queue
 #[derive(Debug, Clone)]
@@ -16,6 +17,18 @@ pub struct QueueEntry {
     pub game_mode: GameMode,
     pub skill_rating: i32,
     pub joined_at: i64,
+}
+
+/// Extended player state for real-time game updates
+#[derive(Debug, Clone, Default)]
+pub struct ExtendedPlayerState {
+    pub velocity_x: f64,
+    pub velocity_y: f64,
+    pub rotation: f64,
+    pub action: i32,
+    pub is_ability_active: bool,
+    pub active_upgrade_id: i32,
+    pub skin_id: i32,
 }
 
 /// Manages all game state for multiplayer
@@ -28,6 +41,10 @@ pub struct GameStateManager {
     pub matched: DashMap<String, String>,
     /// Broadcast channel for WebSocket messages per room
     pub room_broadcasts: DashMap<String, broadcast::Sender<ServerMessage>>,
+    /// Extended player states: (room_id, player_id) -> ExtendedPlayerState
+    pub player_states: DashMap<(String, String), ExtendedPlayerState>,
+    /// Server-authoritative game instances (v2)
+    pub game_instances: DashMap<String, Arc<RwLock<GameInstance>>>,
 }
 
 impl GameStateManager {
@@ -37,6 +54,8 @@ impl GameStateManager {
             queue: DashMap::new(),
             matched: DashMap::new(),
             room_broadcasts: DashMap::new(),
+            player_states: DashMap::new(),
+            game_instances: DashMap::new(),
         }
     }
 
@@ -141,14 +160,17 @@ impl GameStateManager {
 
         // After a short delay, set to in progress (in real impl this would be async)
         room.status = RoomStatus::InProgress;
+        let room_clone = room.clone();
 
         if let Some(tx) = self.room_broadcasts.get(room_id) {
             let _ = tx.send(ServerMessage::GameStarted {
                 room_id: room_id.to_string(),
+                room: room_clone.clone(),
+                initial_state: None,
             });
         }
 
-        Some(room.clone())
+        Some(room_clone)
     }
 
     pub fn end_game(&self, room_id: &str, winner_id: Option<String>) -> Option<GameRoom> {
@@ -173,6 +195,17 @@ impl GameStateManager {
     }
 
     pub fn delete_room(&self, room_id: &str) {
+        // Clean up player states for this room
+        let keys_to_remove: Vec<(String, String)> = self.player_states
+            .iter()
+            .filter(|entry| entry.key().0 == room_id)
+            .map(|entry| entry.key().clone())
+            .collect();
+
+        for key in keys_to_remove {
+            self.player_states.remove(&key);
+        }
+
         self.rooms.remove(room_id);
         self.room_broadcasts.remove(room_id);
     }
@@ -198,6 +231,58 @@ impl GameStateManager {
             }
         }
         false
+    }
+
+    /// Update full player state including extended fields
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_player_state(
+        &self,
+        room_id: &str,
+        player_id: &str,
+        position_x: f64,
+        position_y: f64,
+        rotation: f64,
+        velocity_x: f64,
+        velocity_y: f64,
+        action: i32,
+        is_ability_active: bool,
+        active_upgrade_id: i32,
+        skin_id: i32,
+    ) -> bool {
+        // Update position in room
+        if let Some(mut room) = self.rooms.get_mut(room_id) {
+            for player in room.players.iter_mut() {
+                if player.id == player_id {
+                    player.position_x = position_x;
+                    player.position_y = position_y;
+                    player.skin_id = skin_id;
+                    player.upgrade_id = active_upgrade_id;
+                    break;
+                }
+            }
+        } else {
+            return false;
+        }
+
+        // Update extended state
+        let key = (room_id.to_string(), player_id.to_string());
+        self.player_states.insert(key, ExtendedPlayerState {
+            velocity_x,
+            velocity_y,
+            rotation,
+            action,
+            is_ability_active,
+            active_upgrade_id,
+            skin_id,
+        });
+
+        true
+    }
+
+    /// Get extended player state for broadcasting
+    pub fn get_player_extended_state(&self, room_id: &str, player_id: &str) -> Option<ExtendedPlayerState> {
+        let key = (room_id.to_string(), player_id.to_string());
+        self.player_states.get(&key).map(|s| s.clone())
     }
 
     pub fn update_player_score(&self, room_id: &str, player_id: &str, score_delta: i32) -> bool {
@@ -392,6 +477,72 @@ impl GameStateManager {
         for room_id in empty_rooms {
             self.delete_room(&room_id);
         }
+    }
+
+    // ============================================
+    // Server-Authoritative Game (v2)
+    // ============================================
+
+    /// Start a server-authoritative game instance for a room
+    pub fn start_game_v2(&self, room_id: &str) -> Option<AuthoritativeGameState> {
+        let room = self.rooms.get(room_id)?;
+
+        // Convert room settings to server settings
+        let server_settings = ServerRoomSettings {
+            is_private: room.settings.is_private,
+            password: room.settings.password.clone(),
+            time_limit: room.settings.time_limit,
+            score_limit: room.settings.score_limit,
+            map_width: room.settings.map_width,
+            map_height: room.settings.map_height,
+            enemy_count: room.settings.enemy_count,
+            coin_count: room.settings.coin_count,
+            enable_boss: room.settings.enable_boss,
+            tick_rate: room.settings.tick_rate,
+        };
+
+        // Get player info
+        let player_infos: Vec<(String, i32, i32)> = room.players.iter()
+            .map(|p| (p.id.clone(), p.skin_id, p.upgrade_id))
+            .collect();
+
+        // Create game instance
+        let game = GameInstance::new(room_id.to_string(), server_settings, player_infos);
+        let initial_state = game.get_state(true); // Include full map
+
+        // Store the game instance
+        self.game_instances.insert(room_id.to_string(), Arc::new(RwLock::new(game)));
+
+        // Update room status
+        drop(room);
+        if let Some(mut room) = self.rooms.get_mut(room_id) {
+            room.status = RoomStatus::InProgress;
+        }
+
+        Some(initial_state)
+    }
+
+    /// Add player input to a game instance
+    pub async fn add_player_input(&self, room_id: &str, input: PlayerInput) {
+        if let Some(game) = self.game_instances.get(room_id) {
+            let mut game = game.write().await;
+            game.add_input(input);
+        }
+    }
+
+    /// Get a game instance for updating
+    pub fn get_game_instance(&self, room_id: &str) -> Option<Arc<RwLock<GameInstance>>> {
+        self.game_instances.get(room_id).map(|g| g.clone())
+    }
+
+    /// Check if a room has an active game instance
+    pub fn has_game_instance(&self, room_id: &str) -> bool {
+        self.game_instances.contains_key(room_id)
+    }
+
+    /// Remove a game instance
+    pub fn remove_game_instance(&self, room_id: &str) {
+        self.game_instances.remove(room_id);
     }
 }
 

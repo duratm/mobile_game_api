@@ -5,13 +5,14 @@ mod game_state;
 mod handlers;
 mod models;
 mod multiplayer_handlers;
+mod server_game;
 mod services;
 mod websocket;
 
 use axum::{
     body::Body,
     extract::Request,
-    middleware::{self, Next},
+    middleware::Next,
     response::Response,
     routing::{delete, get, post},
     Router,
@@ -24,8 +25,7 @@ use tower_http::{
     cors::{Any, CorsLayer},
     trace::TraceLayer,
 };
-use tower_http::trace::{DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse};
-use tracing::{info, error, Instrument};
+use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::config::Config;
@@ -52,7 +52,7 @@ use axum::middleware::from_fn;
 use http_body_util::BodyExt;
 
 pub async fn log_requests(
-    mut req: Request<Body>,
+    req: Request<Body>,
     next: Next,
 ) -> Response {
     let (parts, body) = req.into_parts();
@@ -85,6 +85,9 @@ fn format_body(bytes: &Bytes) -> String {
 
 #[tokio::main]
 async fn main() {
+    // Load environment variables from .env file
+    dotenvy::dotenv().ok();
+
     // Setup logging
     tracing_subscriber::registry()
         .with(
@@ -146,21 +149,37 @@ async fn main() {
     // Build router with all routes
     let app = Router::new()
         // ============================================
-        // Authentication Routes (Public)
+        // Authentication Routes (Public) - with /api prefix
         // ============================================
+        .route("/api/auth/google", post(google_auth_handler))
+        .route("/api/auth/guest", post(guest_auth_handler))
+        .route("/api/auth/refresh", post(refresh_token_handler))
+        .route("/api/auth/login", post(login_handler))
+        // Legacy routes without /api prefix
         .route("/auth/google", post(google_auth_handler))
         .route("/auth/guest", post(guest_auth_handler))
         .route("/auth/refresh", post(refresh_token_handler))
-        .route("/auth/login", post(login_handler)) // Legacy endpoint
+        .route("/auth/login", post(login_handler))
         // ============================================
         // Single-Player Game Routes (Protected)
         // ============================================
+        .route("/api/game/sync", post(sync_handler))
+        .route("/api/game/purchase", post(purchase_handler))
         .route("/game/sync", post(sync_handler))
         .route("/game/purchase", post(purchase_handler))
         .with_state(app_state.clone())
         // ============================================
         // Multiplayer Room Routes (Protected)
         // ============================================
+        .route("/api/rooms", post(create_room_handler))
+        .route("/api/rooms", get(list_rooms_handler))
+        .route("/api/rooms/:roomId", get(get_room_handler))
+        .route("/api/rooms/:roomId/join", post(join_room_handler))
+        .route("/api/rooms/:roomId/leave", post(leave_room_handler))
+        .route("/api/rooms/:roomId/ready", post(set_ready_handler))
+        .route("/api/rooms/:roomId/start", post(start_game_handler))
+        .route("/api/rooms/:roomId", delete(delete_room_handler))
+        // Legacy multiplayer routes
         .route("/multiplayer/rooms", post(create_room_handler))
         .route("/multiplayer/rooms", get(list_rooms_handler))
         .route("/multiplayer/rooms/:roomId", get(get_room_handler))
@@ -173,6 +192,10 @@ async fn main() {
         // ============================================
         // Matchmaking Routes (Protected)
         // ============================================
+        .route("/api/matchmaking/join", post(join_queue_handler))
+        .route("/api/matchmaking/leave", delete(leave_queue_handler))
+        .route("/api/matchmaking/status", get(get_matchmaking_status_handler))
+        // Legacy matchmaking routes
         .route("/multiplayer/matchmaking/queue", post(join_queue_handler))
         .route("/multiplayer/matchmaking/queue", delete(leave_queue_handler))
         .route("/multiplayer/matchmaking/status", get(get_matchmaking_status_handler))
@@ -180,6 +203,9 @@ async fn main() {
         // ============================================
         // Stats & Leaderboard Routes (Protected)
         // ============================================
+        .route("/api/players/stats", get(get_player_stats_handler))
+        .route("/api/leaderboard", get(get_leaderboard_handler))
+        // Legacy stats routes
         .route("/multiplayer/stats", get(get_player_stats_handler))
         .route("/multiplayer/leaderboard", get(get_leaderboard_handler))
         .with_state(app_state.clone())

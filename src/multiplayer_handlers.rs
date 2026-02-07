@@ -11,7 +11,7 @@ use crate::handlers::get_player_by_id;
 use crate::models::{
     CreateRoomRequest, ErrorResponse, GameRoom, JoinQueueRequest, JoinRoomRequest,
     LeaderboardEntry, LeaderboardQuery, ListRoomsQuery, ListRoomsResponse, MatchmakingResponse,
-    MatchmakingStatus, PlayerStats, ReadyQuery, RoomPlayer,
+    MatchmakingStatus, PlayerStats, ReadyQuery, RoomPlayer, SetReadyRequest,
 };
 use crate::AppState;
 
@@ -36,7 +36,15 @@ pub async fn create_room_handler(
         .ok_or_else(|| make_not_found_error("Player"))?;
 
     let room_id = format!("room_{}", uuid::Uuid::new_v4());
-    let settings = payload.settings.unwrap_or_default();
+
+    // Use provided settings or generate default (which includes map_seed)
+    let mut settings = payload.settings.unwrap_or_default();
+
+    // Ensure map_seed is set (if user provided settings but no seed)
+    if settings.map_seed == 0 {
+        use rand::Rng;
+        settings.map_seed = rand::thread_rng().gen::<i64>();
+    }
 
     let room = GameRoom::new(
         room_id.clone(),
@@ -49,7 +57,7 @@ pub async fn create_room_handler(
     );
 
     game_state.create_room(room.clone());
-    info!("Room created: {}", room_id);
+    info!("Room created: {} with mapSeed: {}", room_id, room.settings.map_seed);
 
     Ok(Json(room))
 }
@@ -232,22 +240,27 @@ pub async fn set_ready_handler(
     State((app_state, game_state)): State<(AppState, Arc<GameStateManager>)>,
     Path(room_id): Path<String>,
     Query(query): Query<ReadyQuery>,
+    body: Option<Json<SetReadyRequest>>,
 ) -> Result<Json<GameRoom>, (StatusCode, Json<ErrorResponse>)> {
     let claims = auth::extract_and_verify_jwt(&headers, &app_state.config.jwt_secret)
         .map_err(|(_status, code)| make_auth_error(&code))?;
 
     let player_id = format!("player_{}", claims.sub);
 
+    // Prefer JSON body, fall back to query param
+    let is_ready = body.map(|b| b.is_ready).unwrap_or(query.ready);
+
     let room = game_state
-        .set_player_ready(&room_id, &player_id, query.ready)
+        .set_player_ready(&room_id, &player_id, is_ready)
         .ok_or_else(|| make_not_found_error("Room or player"))?;
 
-    info!("Player {} set ready={} in room {}", player_id, query.ready, room_id);
+    info!("Player {} set ready={} in room {}", player_id, is_ready, room_id);
 
     Ok(Json(room))
 }
 
 /// POST /multiplayer/rooms/{roomId}/start - Start the game (host only)
+/// This now creates a server-authoritative game instance (v2)
 pub async fn start_game_handler(
     headers: HeaderMap,
     State((app_state, game_state)): State<(AppState, Arc<GameStateManager>)>,
@@ -273,11 +286,33 @@ pub async fn start_game_handler(
         ));
     }
 
+    // Start v2 server-authoritative game
+    let initial_state = game_state
+        .start_game_v2(&room_id)
+        .ok_or_else(|| make_server_error())?;
+
+    // Get updated room
     let room = game_state
-        .start_game(&room_id)
+        .get_room(&room_id)
         .ok_or_else(|| make_not_found_error("Room"))?;
 
-    info!("Game started in room {}", room_id);
+    // Broadcast game_started with initial state via WebSocket
+    if let Some(tx) = game_state.get_room_broadcast(&room_id) {
+        // Send the initial state as JSON
+        let game_started_msg = serde_json::json!({
+            "type": "game_started",
+            "roomId": room_id,
+            "initialState": initial_state
+        });
+
+        let _ = tx.send(crate::models::ServerMessage::GameStartedV2 {
+            room_id: room_id.clone(),
+            room: room.clone(),
+            initial_state: Some(initial_state), // Initial state sent via custom JSON above
+        });
+    }
+
+    info!("Game started (v2 server-authoritative) in room {}", room_id);
 
     Ok(Json(room))
 }

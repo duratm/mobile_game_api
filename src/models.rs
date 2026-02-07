@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-
+use crate::server_game::{GameStatus, MapCell, MapState, ServerEnemyState, ServerGameEvent, ServerPlayerState, ServerProjectileState};
 // ============================================
 // Single-Player Game State
 // ============================================
@@ -16,6 +16,24 @@ pub struct GameState {
     pub active_upgrade_id: i32,
     #[serde(default)]
     pub timestamp: i64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthoritativeGameState {
+    pub room_id: String,
+    pub timestamp: i64,
+    pub tick: u64,
+    pub game_time: f64,
+    pub time_remaining: f64,
+    pub status: GameStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub map: Option<MapState>,
+    pub map_changes: Vec<MapCell>,
+    pub players: Vec<ServerPlayerState>,
+    pub enemies: Vec<ServerEnemyState>,
+    pub projectiles: Vec<ServerProjectileState>,
+    pub events: Vec<ServerGameEvent>,
 }
 
 // ============================================
@@ -194,17 +212,68 @@ pub struct RoomSettings {
     pub password: Option<String>,
     pub time_limit: i32,
     pub score_limit: i32,
+    #[serde(default = "default_map_id")]
     pub map_id: i32,
+    /// Random seed for deterministic map generation
+    #[serde(default)]
+    pub map_seed: i64,
+    /// Map width in cells (default: 40)
+    #[serde(default = "default_map_size")]
+    pub map_width: i32,
+    /// Map height in cells (default: 40)
+    #[serde(default = "default_map_size")]
+    pub map_height: i32,
+    /// Number of enemies to spawn (default: 5)
+    #[serde(default = "default_enemy_count")]
+    pub enemy_count: i32,
+    /// Number of coins to spawn (default: 20)
+    #[serde(default = "default_coin_count")]
+    pub coin_count: i32,
+    /// Whether to spawn a boss enemy (default: false)
+    #[serde(default)]
+    pub enable_boss: bool,
+    /// Server tick rate in Hz (default: 20)
+    #[serde(default = "default_tick_rate")]
+    pub tick_rate: i32,
+}
+
+fn default_map_size() -> i32 {
+    40
+}
+
+fn default_map_id() -> i32 {
+    1
+}
+
+fn default_enemy_count() -> i32 {
+    5
+}
+
+fn default_coin_count() -> i32 {
+    20
+}
+
+fn default_tick_rate() -> i32 {
+    20
 }
 
 impl Default for RoomSettings {
     fn default() -> Self {
+        use rand::Rng;
+        let mut rng = rand::thread_rng();
         Self {
             is_private: false,
             password: None,
             time_limit: 300,
             score_limit: 100,
             map_id: 1,
+            map_seed: rng.gen::<i64>(),
+            map_width: 40,
+            map_height: 40,
+            enemy_count: 5,
+            coin_count: 20,
+            enable_boss: false,
+            tick_rate: 20,
         }
     }
 }
@@ -355,9 +424,17 @@ pub struct ListRoomsResponse {
     pub page_size: i32,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Default)]
 pub struct ReadyQuery {
+    #[serde(default)]
     pub ready: bool,
+}
+
+/// JSON body for setting ready status (as per API spec)
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SetReadyRequest {
+    pub is_ready: bool,
 }
 
 // ============================================
@@ -466,17 +543,45 @@ pub enum ClientMessage {
         #[serde(rename = "isReady")]
         is_ready: bool,
     },
+    /// V2 Server-authoritative input: client sends joystick values only
     PlayerInput {
         #[serde(rename = "roomId")]
         room_id: String,
         #[serde(rename = "playerId")]
         player_id: String,
-        #[serde(rename = "inputX")]
+        /// Joystick X axis (-1.0 to 1.0)
+        #[serde(rename = "inputX", default)]
         input_x: f64,
-        #[serde(rename = "inputY")]
+        /// Joystick Y axis (-1.0 to 1.0)
+        #[serde(rename = "inputY", default)]
         input_y: f64,
-        action: i32,
+        /// Is ability button pressed
+        #[serde(rename = "abilityPressed", default)]
+        ability_pressed: bool,
+        /// For client-side prediction reconciliation
+        #[serde(rename = "sequenceNumber", default)]
+        sequence_number: u32,
+        #[serde(default)]
         timestamp: i64,
+        // Legacy v1 fields (for backwards compatibility)
+        #[serde(rename = "positionX", default)]
+        position_x: Option<f64>,
+        #[serde(rename = "positionY", default)]
+        position_y: Option<f64>,
+        #[serde(default)]
+        rotation: Option<f64>,
+        #[serde(rename = "velocityX", default)]
+        velocity_x: Option<f64>,
+        #[serde(rename = "velocityY", default)]
+        velocity_y: Option<f64>,
+        #[serde(default)]
+        action: Option<i32>,
+        #[serde(rename = "isAbilityActive", default)]
+        is_ability_active: Option<bool>,
+        #[serde(rename = "activeUpgradeId", default)]
+        active_upgrade_id: Option<i32>,
+        #[serde(rename = "skinId", default)]
+        skin_id: Option<i32>,
     },
     Chat {
         #[serde(rename = "roomId")]
@@ -503,6 +608,12 @@ pub struct PlayerGameState {
     pub score: i32,
     pub is_alive: bool,
     pub active_ability: i32,
+    /// Whether player is currently using their ability
+    pub is_ability_active: bool,
+    /// Equipped upgrade (0=none, 1=drill, 2=gun)
+    pub active_upgrade_id: i32,
+    /// Player's skin selection
+    pub skin_id: i32,
 }
 
 /// Game object in the world
@@ -544,6 +655,9 @@ pub struct GameStateUpdate {
 #[derive(Serialize, Debug, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
+    GameStateUpdateV2 {
+        state: AuthoritativeGameState,
+    },
     GameStateUpdate {
         state: GameStateUpdate,
     },
@@ -577,6 +691,16 @@ pub enum ServerMessage {
     GameStarted {
         #[serde(rename = "roomId")]
         room_id: String,
+        room: GameRoom,
+        #[serde(rename = "initialState", skip_serializing_if = "Option::is_none")]
+        initial_state: Option<GameStateUpdate>,
+    },
+    GameStartedV2 {
+        #[serde(rename = "roomId")]
+        room_id: String,
+        room: GameRoom,
+        #[serde(rename = "initialState", skip_serializing_if = "Option::is_none")]
+        initial_state: Option<AuthoritativeGameState>,
     },
     GameEnded {
         #[serde(rename = "roomId")]

@@ -569,6 +569,7 @@ dependencies = [
  "axum",
  "chrono",
  "dashmap",
+ "dotenvy",
  "futures",
  "http-body-util",
  "jsonwebtoken",
